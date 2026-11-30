@@ -6,5 +6,5 @@ IF ANYBODY KNOWS HOW TO PORT (preferably psych engine) FNF MODS PLEASE TELL ME! 
 # fnf-modded
 https://cheese-passport-species-regarding.trycloudflare.com/WIP/
 Https://Google.com
-TikTok.com
-ryansjm.github.io/
+https://TikTok.com
+https://ryansjm.github.io/
