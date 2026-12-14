@@ -58,6 +58,9 @@ dialog::backdrop{background:#0009}
 table{width:100%;border-collapse:collapse;margin:10px 0}
 td{padding:4px 0;border-bottom:1px solid var(--line);vertical-align:top;word-break:break-word}
 td:first-child{color:var(--dim);width:42%}
+#busy{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;background:#000d;text-align:center;padding:20px}
+#busy progress{width:min(360px,90%);accent-color:var(--accent)}
+#busy small{color:var(--dim);max-width:420px}
 #drag{position:fixed;inset:8px;border:3px dashed var(--accent);border-radius:12px;display:none;pointer-events:none;z-index:9}
 body.drag #drag{display:block}
 /* fullscreen */
@@ -82,6 +85,7 @@ body.drag #drag{display:block}
   <button id="openD">Folder</button>
   <button id="openU">Stream URL</button>
   <button id="openS">Subtitles</button>
+  <button id="conv" title="Use FFmpeg if a file has no sound or picture">Convert</button>
   <span class="sp"></span>
   <button id="info">Info</button>
   <button id="help">Keys</button>
@@ -94,6 +98,7 @@ body.drag #drag{display:block}
     <canvas id="viz" hidden></canvas>
     <div id="empty"><div style="font-size:42px">▶</div><div>Drop video, audio or subtitle files here</div><button id="openE">Choose files</button></div>
     <div id="subs"></div>
+    <div id="busy" hidden><div id="bmsg" role="status"></div><progress id="bbar" max="1"></progress><small id="bnote"></small><button id="bcancel">Cancel</button></div>
     <div id="toast" role="status"></div>
   </div>
   <aside id="aside">
@@ -110,6 +115,7 @@ body.drag #drag{display:block}
       <h3>Equalizer</h3>
       <select id="preset" aria-label="Equalizer preset"></select>
       <div id="eq"></div>
+      <div id="trackbox" hidden><h3>Audio track</h3><select id="track" aria-label="Audio track"></select></div>
       <h3>Options</h3>
       <div class="btns"><button id="comp">Normalize loudness</button><button id="vizb">Visualizer</button></div>
     </div>
@@ -150,7 +156,7 @@ body.drag #drag{display:block}
 </footer>
 </div>
 <div id="drag"></div>
-<input id="fi" type="file" multiple hidden accept="video/*,audio/*,.mkv,.avi,.mov,.flac,.opus,.m3u,.m3u8,.srt,.vtt">
+<input id="fi" type="file" multiple hidden accept="video/*,audio/*,.mkv,.avi,.mov,.flac,.opus,.wmv,.flv,.ts,.m2ts,.mts,.mpg,.mpeg,.vob,.3gp,.divx,.asf,.rm,.rmvb,.wma,.ac3,.eac3,.dts,.aiff,.ape,.amr,.mka,.m3u,.m3u8,.srt,.vtt">
 <input id="di" type="file" webkitdirectory hidden>
 <input id="si" type="file" accept=".srt,.vtt" hidden>
 <dialog id="dlg"><div id="dbody"></div><form method="dialog" style="text-align:right"><button>Close</button></form></dialog>
@@ -172,7 +178,7 @@ function toast(m,ms=1600){const t=$('toast');t.textContent=m;t.classList.add('sh
 function fmt(s){if(!isFinite(s))return '--:--';s=Math.max(0,Math.floor(s));const h=s/3600|0,m=(s/60|0)%60,x=s%60;return (h?h+':':'')+String(m).padStart(2,'0')+':'+String(x).padStart(2,'0')}
 const clamp=(x,a,b)=>Math.min(b,Math.max(a,x));
 const isSub=n=>/\.(srt|vtt)$/i.test(n);
-const isMedia=f=>/^(video|audio)\//.test(f.type)||/\.(mp4|m4v|webm|ogv|ogg|mkv|mov|avi|mp3|m4a|aac|wav|flac|opus)$/i.test(f.name);
+const isMedia=f=>/^(video|audio)\//.test(f.type)||/\.(mp4|m4v|webm|ogv|ogg|mkv|mov|avi|mp3|m4a|aac|wav|flac|opus|wmv|flv|ts|m2ts|mts|mpg|mpeg|vob|3gp|divx|asf|rm|rmvb|wma|ac3|eac3|dts|aiff|ape|amr|mka)$/i.test(f.name);
 
 /* ---------- audio graph (local files only) ---------- */
 const FREQ=[31,62,125,250,500,1000,2000,4000,8000,16000];
@@ -241,6 +247,7 @@ function savePos(){
 }
 let blobURL;
 function unload(){
+  cancelJob();$('trackbox').hidden=true;
   savePos();
   [vl,vr].forEach(e=>{e.pause();e.removeAttribute('src');e.load()});
   if(blobURL){URL.revokeObjectURL(blobURL);blobURL=null}
@@ -251,9 +258,10 @@ function load(i){
   const it=list[i];if(!it)return;
   unload();cur=i;
   v=it.file?vl:vr;vl.hidden=v!==vl;vr.hidden=v!==vr;
-  v.src=it.file?(blobURL=URL.createObjectURL(it.file)):it.url;
+  v.src=it.file?(blobURL=URL.createObjectURL(it.conv||it.file)):it.url;
   v.playbackRate=v.defaultPlaybackRate=rate;applyVol();filtersCSS();
-  if(it.sub)loadSub(it.sub);
+  if(it.sub||it.embedded)loadSub(it.sub||it.embedded);
+  showTracks(it);
   $('empty').hidden=true;document.title=it.name+' – Lumen';render();toast(it.name);
   v.play().catch(()=>{});
 }
@@ -386,14 +394,159 @@ function ui(){
   e.addEventListener('loadedmetadata',()=>{
     const t=store.get('pos',{})[list[cur]?.name];
     if(t&&t<e.duration){e.currentTime=t;toast('Resumed at '+fmt(t),2500)}
+    // A video file with no picture means the browser lacks the video codec.
+    const it=list[cur];
+    if(e===v&&it?.file&&!it.conv&&!e.videoWidth&&/\.(mp4|m4v|mkv|mov|avi|webm|wmv|flv|ts|m2ts|mts|mpg|mpeg|vob|3gp|divx|asf)$/i.test(it.name))convert(it);
+  });
+  // Picture but no sound is usually AC3/DTS audio. Chromium exposes a decoded-byte counter for this.
+  e.addEventListener('timeupdate',()=>{
+    const it=list[cur];
+    if(e===v&&it?.file&&!it.conv&&!it.checked&&e.currentTime>2&&e.videoWidth&&!e.muted&&e.webkitAudioDecodedByteCount!==undefined){
+      it.checked=true;if(!e.webkitAudioDecodedByteCount)toast('No sound? Press Convert to fix it with FFmpeg.',6000);
+    }
   });
   e.addEventListener('ended',()=>{
     savePos();if(e!==v)return;
     if(repeat===2){e.currentTime=0;e.play()}else go(1);
   });
-  e.addEventListener('error',()=>{if(e===v&&e.getAttribute('src'))toast("Your browser can't play this file or stream. Its format or codec may be unsupported.",6000)});
+  e.addEventListener('error',()=>{
+    if(e!==v||!e.getAttribute('src'))return;
+    const it=list[cur];
+    if(it.file&&!it.conv)return convert(it);
+    toast("Your browser can't play this file or stream. Its format or codec may be unsupported.",6000);
+  });
   e.addEventListener('click',toggle);e.addEventListener('dblclick',fullscreen);
 });
+
+/* ---------- FFmpeg (WebAssembly) fallback ---------- */
+const CORE='https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/esm/';
+const WORKER=`
+let core,logs=[];
+onmessage=async({data:m})=>{
+  try{
+    let out;
+    if(m.cmd==='init'){
+      // URLs are made here: a page opened from disk can't share blob URLs with its worker.
+      const js=URL.createObjectURL(m.js),wasm=URL.createObjectURL(m.wasm);
+      const {default:create}=await import(js);
+      core=await create({mainScriptUrlOrBlob:js+'#'+btoa(JSON.stringify({wasmURL:wasm,workerURL:''}))});
+      core.setLogger(({message})=>{logs.push(message);postMessage({log:message})});
+      core.FS.mkdir('/in');core.FS.mount(core.FS.filesystems.WORKERFS,{files:[m.file]},'/in');
+    }else if(m.cmd==='exec'){
+      logs=[];core.setTimeout(-1);
+      try{core.exec(...m.args)}catch(e){logs.push(String(e));core.ret||=1}
+      out={ret:core.ret,log:logs.join('\\n')};core.reset();
+    }else if(m.cmd==='read'){
+      out=core.FS.readFile(m.name);core.FS.unlink(m.name);
+      return postMessage({id:m.id,out},[out.buffer]);
+    }
+    postMessage({id:m.id,out});
+  }catch(e){postMessage({id:m.id,error:String(e&&e.message||e)})}
+};`;
+let coreFiles,job=null;
+function busy(msg,frac,note){
+  $('busy').hidden=false;$('bmsg').textContent=msg;
+  if(frac==null)$('bbar').removeAttribute('value');else $('bbar').value=frac;
+  if(note!=null)$('bnote').textContent=note;
+}
+function cancelJob(){if(job){job.abort.abort();job.worker?.terminate();job.fail?.(new Error('cancelled'));job=null}$('busy').hidden=true}
+async function getCore(signal){
+  if(coreFiles)return coreFiles;
+  const get=async(name,type)=>{
+    const r=await fetch(CORE+name,{signal});if(!r.ok)throw new Error('download');
+    const parts=[];let got=0;
+    for(const rd=r.body.getReader();;){
+      const {done,value}=await rd.read();if(done)break;
+      parts.push(value);got+=value.length;
+      busy('Downloading FFmpeg… '+(got/1048576).toFixed(1)+' MB',null);
+    }
+    return new Blob(parts,{type});
+  };
+  const js=await get('ffmpeg-core.js','text/javascript');
+  const wasm=await get('ffmpeg-core.wasm','application/wasm');
+  return coreFiles={js,wasm};
+}
+function parseProbe(log){
+  const d=log.match(/Duration: (\d+):(\d+):([\d.]+)/);
+  const streams=[...log.matchAll(/Stream #0:(\d+)(?:\[[^\]]*\])?(?:\((\w+)\))?: (Video|Audio|Subtitle): (\w+)(.*)/g)]
+    .map(m=>({i:+m[1],lang:m[2]||'',type:m[3],codec:m[4],rest:m[5]}));
+  return {duration:d?d[1]*3600+d[2]*60+ +d[3]:0,streams};
+}
+async function convert(it){
+  if(job||!it?.file)return;
+  const me=job={abort:new AbortController()};
+  const note='The first use downloads about 31 MB. Files that need video re-encoding can take longer than their running time.';
+  try{
+    v.pause();busy('Loading FFmpeg…',null,note);
+    const urls=await getCore(me.abort.signal);if(job!==me)return;
+    const src=URL.createObjectURL(new Blob([WORKER],{type:'text/javascript'}));
+    const w=me.worker=new Worker(src);
+    let id=0,total=0,label='';const wait={};
+    w.onmessage=({data:m})=>{
+      if(m.log!==undefined){
+        const t=m.log.match(/time=(\d+):(\d+):([\d.]+)/);
+        if(t&&total&&label){const f=Math.min(1,(t[1]*3600+t[2]*60+ +t[3])/total);busy(label+' '+Math.round(f*100)+'%',f)}
+        return;
+      }
+      const p=wait[m.id];delete wait[m.id];m.error?p.no(new Error(m.error)):p.ok(m.out);
+    };
+    const call=(cmd,x)=>new Promise((ok,no)=>{me.fail=no;w.onerror=()=>no(new Error('worker'));wait[++id]={ok,no};w.postMessage({id,cmd,...x})});
+    busy('Starting FFmpeg…',null);
+    await call('init',{...urls,file:it.file});
+    const input='/in/'+it.file.name;
+    busy('Reading the file…',null);
+    const info=parseProbe((await call('exec',{args:['-hide_banner','-i',input]})).log);
+    const video=info.streams.find(s=>s.type==='Video'&&!s.rest.includes('attached pic'));
+    const audios=info.streams.filter(s=>s.type==='Audio');
+    if(!video&&!audios.length)throw new Error('nostream');
+    total=info.duration;it.audios=audios;
+    const audio=audios[it.track||0];
+    const out=video?'out.mp4':'out.m4a';
+    const build=copy=>{
+      const a=['-hide_banner','-fflags','+genpts','-i',input];
+      if(video){
+        a.push('-map','0:'+video.i);
+        if(copy)a.push('-c:v','copy');
+        else a.push('-c:v','libx264','-preset','ultrafast','-crf','23','-pix_fmt','yuv420p','-vf',"scale=w='trunc(min(1280,iw)/2)*2':h=-2");
+      }
+      if(audio){a.push('-map','0:'+audio.i);if(audio.codec==='aac')a.push('-c:a','copy');else a.push('-c:a','aac','-ac','2','-b:a','192k')}
+      a.push('-sn','-dn',out);return a;
+    };
+    // Repackage without re-encoding when the video is already 8-bit H.264.
+    const canCopy=video&&video.codec==='h264'&&/yuvj?420p[(,]/.test(video.rest);
+    label=!video||canCopy?'Converting…':'Re-encoding video…';
+    busy(label,0);
+    let r=await call('exec',{args:build(canCopy)});
+    if(r.ret&&canCopy){label='Re-encoding video…';r=await call('exec',{args:['-y',...build(false)]})}
+    if(r.ret)throw new Error(/memory|abort/i.test(r.log)?'memory':'failed');
+    const data=await call('read',{name:out});
+    const text=info.streams.find(s=>s.type==='Subtitle'&&/^(subrip|ass|ssa|mov_text|webvtt|text)$/.test(s.codec));
+    if(text&&!it.sub){
+      label='';busy('Extracting subtitles…',null);
+      const s=await call('exec',{args:['-hide_banner','-i',input,'-map','0:'+text.i,'subs.srt']});
+      if(!s.ret)it.embedded=new Blob([await call('read',{name:'subs.srt'})]);
+    }
+    if(job!==me)return;
+    list.forEach(x=>delete x.conv);            // keep only one converted copy in memory
+    it.conv=new Blob([data],{type:video?'video/mp4':'audio/mp4'});
+    w.terminate();job=null;
+    load(list.indexOf(it));
+  }catch(e){
+    if(job!==me)return;
+    cancelJob();
+    const why={download:"Couldn't download FFmpeg. Check your internet connection.",nostream:'FFmpeg found no video or audio in this file.',
+      memory:'This file is too large to convert inside the browser.'}[e.message]||(!coreFiles?"Couldn't download FFmpeg. Check your internet connection.":"FFmpeg couldn't convert this file. It may be damaged, protected or too large.");
+    toast(why,7000);
+  }
+}
+function showTracks(it){
+  const a=it.audios||[];$('trackbox').hidden=a.length<2;$('track').textContent='';
+  a.forEach((s,i)=>$('track').add(new Option(`Track ${i+1}${s.lang&&s.lang!=='und'?' · '+s.lang:''} (${s.codec})`,i)));
+  $('track').value=it.track||0;
+}
+$('track').onchange=e=>{const it=list[cur];it.track=+e.target.value;convert(it)};
+$('conv').onclick=()=>{const it=list[cur];if(!it)return toast('Open a file first');if(!it.file)return toast('FFmpeg conversion works on local files only');if(it.conv)return toast('Already converted');convert(it)};
+$('bcancel').onclick=()=>{cancelJob();toast('Conversion cancelled')};
 
 /* ---------- buttons and inputs ---------- */
 $('openF').onclick=$('openE').onclick=()=>$('fi').click();
